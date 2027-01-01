@@ -1,0 +1,26 @@
+[package]
+name = "orderbook-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A single-threaded price-time priority limit order book with integer ticks and lots"
+license = "MIT"
+publish = false
+
+[lib]
+name = "orderbook"
+bench = false
+
+[dependencies]
+thiserror = "2.0.30"
+
+[dev-dependencies]
+proptest = "1.12.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
