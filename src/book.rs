@@ -1,8 +1,9 @@
-//! Storage: price levels, FIFO queues and the id index. Trading rules live in `matching`.
+//! Storage: price levels and the id index. Trading rules live in `matching`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::order::{Lots, Order, OrderId, Side, Ticks};
+use crate::queue::{Arena, Queue, Slot};
 
 /// Summary of one price level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,24 +16,23 @@ pub struct LevelView {
     pub orders: usize,
 }
 
-/// Orders at one price, oldest first.
-#[derive(Debug, Clone, Default)]
-struct Level {
-    total: Lots,
-    queue: VecDeque<Order>,
-}
-
-impl Level {
-    fn view(&self, price: Ticks) -> LevelView {
-        LevelView {
-            price,
-            qty: self.total,
-            orders: self.queue.len(),
-        }
+fn view(price: Ticks, queue: &Queue) -> LevelView {
+    LevelView {
+        price,
+        qty: queue.total,
+        orders: queue.len,
     }
 }
 
-type Levels = BTreeMap<Ticks, Level>;
+type Levels = BTreeMap<Ticks, Queue>;
+
+/// Borrows the levels of one side and leaves the other fields of the book free to use.
+fn levels_mut<'a>(bids: &'a mut Levels, asks: &'a mut Levels, side: Side) -> &'a mut Levels {
+    match side {
+        Side::Buy => bids,
+        Side::Sell => asks,
+    }
+}
 
 /// A limit order book for one instrument with price-time priority.
 ///
@@ -42,8 +42,10 @@ type Levels = BTreeMap<Ticks, Level>;
 pub struct OrderBook {
     bids: Levels,
     asks: Levels,
-    /// Where each resting order is.
-    index: HashMap<OrderId, (Side, Ticks)>,
+    /// All resting orders, linked into the queues of their levels.
+    arena: Arena,
+    /// Where each resting order is in the arena.
+    index: HashMap<OrderId, Slot>,
 }
 
 impl OrderBook {
@@ -68,19 +70,17 @@ impl OrderBook {
     /// The resting order with this id.
     #[must_use]
     pub fn order(&self, id: OrderId) -> Option<Order> {
-        let &(side, price) = self.index.get(&id)?;
-        let level = self.levels(side).get(&price)?;
-        level.queue.iter().find(|order| order.id == id).copied()
+        self.index.get(&id).map(|&slot| *self.arena.order(slot))
     }
 
     /// The best level of a side: the highest bid or the lowest ask.
     #[must_use]
     pub fn best(&self, side: Side) -> Option<LevelView> {
-        let (&price, level) = match side {
+        let (&price, queue) = match side {
             Side::Buy => self.bids.last_key_value(),
             Side::Sell => self.asks.first_key_value(),
         }?;
-        Some(level.view(price))
+        Some(view(price, queue))
     }
 
     /// All levels of a side, best first.
@@ -92,7 +92,7 @@ impl OrderBook {
         bids.into_iter()
             .flatten()
             .chain(asks.into_iter().flatten())
-            .map(|(&price, level)| level.view(price))
+            .map(|(&price, queue)| view(price, queue))
     }
 
     /// The orders at one price in time priority, oldest first.
@@ -100,20 +100,13 @@ impl OrderBook {
         self.levels(side)
             .get(&price)
             .into_iter()
-            .flat_map(|level| level.queue.iter().copied())
+            .flat_map(|queue| self.arena.iter(queue))
     }
 
     fn levels(&self, side: Side) -> &Levels {
         match side {
             Side::Buy => &self.bids,
             Side::Sell => &self.asks,
-        }
-    }
-
-    fn levels_mut(&mut self, side: Side) -> &mut Levels {
-        match side {
-            Side::Buy => &mut self.bids,
-            Side::Sell => &mut self.asks,
         }
     }
 
@@ -125,28 +118,27 @@ impl OrderBook {
     pub(crate) fn level_total(&self, side: Side, price: Ticks) -> Lots {
         self.levels(side)
             .get(&price)
-            .map_or(Lots::ZERO, |level| level.total)
+            .map_or(Lots::ZERO, |queue| queue.total)
     }
 
     /// Puts an order at the back of the queue at its price.
     ///
     /// The caller has checked that the id is free and that the level total does not overflow.
     pub(crate) fn push_back(&mut self, order: Order) {
-        let level = self.levels_mut(order.side).entry(order.price).or_default();
-        level.total = Lots(level.total.0 + order.qty.0);
-        level.queue.push_back(order);
-        self.index.insert(order.id, (order.side, order.price));
+        let levels = levels_mut(&mut self.bids, &mut self.asks, order.side);
+        let queue = levels.entry(order.price).or_default();
+        let slot = self.arena.push_back(queue, order);
+        self.index.insert(order.id, slot);
     }
 
     /// Removes an order, and its level if it was the last one there.
     pub(crate) fn remove(&mut self, id: OrderId) -> Option<Order> {
-        let (side, price) = self.index.remove(&id)?;
-        let levels = self.levels_mut(side);
-        let level = levels.get_mut(&price)?;
-        let position = level.queue.iter().position(|order| order.id == id)?;
-        let order = level.queue.remove(position)?;
-        level.total = level.total.minus_part(order.qty);
-        if level.queue.is_empty() {
+        let slot = self.index.remove(&id)?;
+        let &Order { side, price, .. } = self.arena.order(slot);
+        let levels = levels_mut(&mut self.bids, &mut self.asks, side);
+        let queue = levels.get_mut(&price)?;
+        let order = self.arena.unlink(queue, slot);
+        if queue.len == 0 {
             levels.remove(&price);
         }
         Some(order)
@@ -154,15 +146,18 @@ impl OrderBook {
 
     /// Lowers the quantity of an order without moving it in its queue.
     pub(crate) fn reduce(&mut self, id: OrderId, qty: Lots) {
-        let Some(&(side, price)) = self.index.get(&id) else {
+        let Some(&slot) = self.index.get(&id) else {
             return;
         };
-        let Some(level) = self.levels_mut(side).get_mut(&price) else {
-            return;
-        };
-        if let Some(order) = level.queue.iter_mut().find(|order| order.id == id) {
-            level.total = level.total.minus_part(order.qty.minus_part(qty));
-            order.qty = qty;
+        let &Order {
+            side,
+            price,
+            qty: old,
+            ..
+        } = self.arena.order(slot);
+        let levels = levels_mut(&mut self.bids, &mut self.asks, side);
+        if let Some(queue) = levels.get_mut(&price) {
+            self.arena.reduce(queue, slot, old.minus_part(qty));
         }
     }
 
@@ -181,22 +176,23 @@ impl OrderBook {
         let Some(mut best) = best else {
             return want;
         };
-        let level = best.get_mut();
+        let queue = best.get_mut();
         while !want.is_zero() {
-            let Some(maker) = level.queue.front_mut() else {
+            let Some(slot) = queue.front() else {
                 break;
             };
-            let traded = want.min(maker.qty);
-            on_trade(maker.id, traded);
+            let &Order { id, qty, .. } = self.arena.order(slot);
+            let traded = want.min(qty);
+            on_trade(id, traded);
             want = want.minus_part(traded);
-            level.total = level.total.minus_part(traded);
-            maker.qty = maker.qty.minus_part(traded);
-            if maker.qty.is_zero() {
-                self.index.remove(&maker.id);
-                level.queue.pop_front();
+            if traded == qty {
+                self.index.remove(&id);
+                self.arena.unlink(queue, slot);
+            } else {
+                self.arena.reduce(queue, slot, traded);
             }
         }
-        if level.queue.is_empty() {
+        if queue.len == 0 {
             best.remove();
         }
         want

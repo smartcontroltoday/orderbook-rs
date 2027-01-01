@@ -20,6 +20,7 @@
 mod book;
 mod matching;
 mod order;
+mod queue;
 
 pub use book::{LevelView, OrderBook};
 pub use order::{Fill, Lots, Order, OrderError, OrderId, Outcome, Side, Ticks};
