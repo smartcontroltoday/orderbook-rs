@@ -22,12 +22,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BEFORE = "bd81287"  # the last commit with VecDeque queues
 METRICS = ["mean", "batch_p50", "batch_p99", "single_p50", "single_p99", "single_p999"]
 
 
 def output(*command: str, cwd: Path = ROOT) -> str:
     return subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def last_commit_before_optimisation() -> str:
+    """The parent of the commit that added src/queue.rs. Needs the full history."""
+    added = output("git", "log", "--diff-filter=A", "--format=%H", "--", "src/queue.rs").split()
+    return output("git", "rev-parse", f"{added[-1]}^").strip()
 
 
 def prepare_base(commit: str) -> Path:
@@ -106,9 +111,11 @@ def first_line(*command: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base", default=BEFORE, help="commit to compare with")
+    parser.add_argument("--base", help="commit to compare with")
     parser.add_argument("--rounds", type=int, default=7)
     args = parser.parse_args()
+
+    args.base = args.base or last_commit_before_optimisation()
 
     sources = [prepare_base(args.base), ROOT]
     latency_bins = [build(source, "latency") for source in sources]
