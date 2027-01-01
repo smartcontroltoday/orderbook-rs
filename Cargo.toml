@@ -15,7 +15,26 @@ bench = false
 thiserror = "2.0.30"
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+inferno = { version = "0.12", default-features = false }
 proptest = "1.12.0"
+rustc-demangle = "0.1"
+
+[[bench]]
+name = "book"
+harness = false
+
+[[bench]]
+name = "latency"
+harness = false
+
+[[bench]]
+name = "profile"
+harness = false
+
+# Function names and line numbers for the profiler; this does not change the generated code.
+[profile.bench]
+debug = "line-tables-only"
 
 [lints.rust]
 unsafe_code = "forbid"
